@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Air Canvas</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #111; font-family: -apple-system, Segoe UI, sans-serif; color: #fff; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  video { display: none; }
+  #bar {
+    position: fixed; top: 0; left: 0; right: 0; height: 52px; display: flex; align-items: center; gap: 18px;
+    padding: 0 18px; background: rgba(30, 30, 30, 0.6); font-weight: 600; font-size: 18px;
+  }
+  #lock.locked { color: #ff8080; }
+  #lock.unlocked { color: #96e696; }
+  #swatch { width: 18px; height: 18px; border-radius: 50%; display: inline-block; }
+  #btns { position: fixed; bottom: 14px; left: 0; right: 0; display: flex; justify-content: center; gap: 10px; }
+  #btns button {
+    font: inherit; font-size: 15px; padding: 10px 16px; border-radius: 22px; border: none;
+    background: rgba(30, 30, 30, 0.7); color: #fff;
+  }
+  #hint { position: fixed; top: 60px; left: 18px; font-size: 13px; color: #ddd; text-shadow: 0 1px 3px #000; }
+  #start {
+    position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 14px; background: #111; text-align: center; padding: 20px;
+  }
+  #start h1 { margin: 0; font-size: 30px; }
+  #start button { font: inherit; font-size: 18px; padding: 14px 30px; border-radius: 28px; border: none; background: #f0505a; color: #fff; }
+  #status { color: #aaa; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>🌸 Air Canvas</h1>
+  <div>Left palm open = unlock · ☝️ draw · 👌 colour · ✊ hold to clear</div>
+  <button id="go">Start camera</button>
+  <div id="status"></div>
+</div>
+
+<div id="bar">
+  <span id="lock" class="locked">LOCKED</span>
+  <span><span id="swatch"></span> <span id="cname">Coral</span></span>
+</div>
+<div id="hint">ok=colour · fist=clear</div>
+<div id="btns">
+  <button id="bDots">Hide dots</button>
+  <button id="bSwap">Swap hands</button>
+  <button id="bClear">Clear</button>
+  <button id="bSave">Save</button>
+</div>
+
+<video id="video" playsinline muted autoplay></video>
+<canvas id="canvas"></canvas>
+
+<script type="module">
+import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+// ---- Settings (same idea as the Python version) ----
+let SWAP_HANDS = false;   // tap "Swap hands" if Left/Right labels are wrong
+const GAP = 16;           // pixels between flowers
+const SMOOTH = 0.4;       // how fast the pen follows your finger
+
+const COLORS = ["rgb(240,80,90)", "rgb(255,182,193)", "rgb(200,170,240)", "rgb(255,180,140)", "rgb(150,230,190)"];
+const COLOR_NAMES = ["Coral", "Pink", "Lavender", "Peach", "Mint"];
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+
+let detector;
+let lastResult = null;
+let lastVideoTime = -1;
+
+let points = [];          // each flower: {x, y, color, size, rot, leaf}
+let colorIndex = 0;
+let lastAction = 0;
+let fistStart = null;
+let lastPt = null;
+let penLost = null;
+let smoothX = null, smoothY = null;
+let showDots = true;
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---- Helper functions ----
+function makeFlower(x, y, color) {
+  return {
+    x, y, color,
+    size: 6 + Math.floor(Math.random() * 4),      // 6..9
+    rot: Math.random() * 72,
+    leaf: Math.random() < 0.33
+  };
+}
+
+function drawFlower(f) {
+  if (f.leaf) {
+    ctx.fillStyle = "rgb(80,170,90)";
+    ctx.beginPath();
+    ctx.ellipse(f.x + f.size, f.y + f.size, f.size, f.size / 2, Math.PI / 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = f.color;
+  for (let k = 0; k < 5; k++) {
+    const a = (k * 72 + f.rot) * Math.PI / 180;
+    ctx.beginPath();
+    ctx.arc(f.x + f.size * Math.cos(a), f.y + f.size * Math.sin(a), f.size * 0.75, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = "rgb(255,220,120)";
+  ctx.beginPath();
+  ctx.arc(f.x, f.y, f.size / 2, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function fingersUp(hand) {
+  const up = [];
+  up.push(dist(hand[4], hand[17]) > dist(hand[3], hand[17]));        // thumb
+  for (const [tip, joint] of [[8, 6], [12, 10], [16, 14], [20, 18]]) {
+    up.push(dist(hand[tip], hand[0]) > dist(hand[joint], hand[0]) * 1.15);
+  }
+  return up;
+}
+
+// Where the video sits on screen (fills the screen, mirrored like a selfie)
+function videoBox() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const scale = Math.max(canvas.width / vw, canvas.height / vh);
+  const w = vw * scale, h = vh * scale;
+  return { x: (canvas.width - w) / 2, y: (canvas.height - h) / 2, w, h };
+}
+
+function toScreen(p, box) {
+  return { x: box.x + (1 - p.x) * box.w, y: box.y + p.y * box.h };   // 1 - x = mirror
+}
+
+// ---- Buttons ----
+document.getElementById("bDots").onclick = (e) => {
+  showDots = !showDots;
+  e.target.textContent = showDots ? "Hide dots" : "Show dots";
+};
+document.getElementById("bSwap").onclick = () => { SWAP_HANDS = !SWAP_HANDS; };
+document.getElementById("bClear").onclick = () => { points = []; };
+document.getElementById("bSave").onclick = () => {
+  const link = document.createElement("a");
+  link.download = "air_art_" + Date.now() + ".png";
+  link.href = canvas.toDataURL("image/png");
+  link.click();
+};
+
+// ---- Start ----
+document.getElementById("go").onclick = async () => {
+  const status = document.getElementById("status");
+  try {
+    status.textContent = "Loading hand tracker...";
+    const vision = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+    );
+    detector = await HandLandmarker.createFromOptions(vision, {
+      baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "GPU"
+      },
+      runningMode: "VIDEO",
+      numHands: 2
+    });
+
+    status.textContent = "Asking for camera...";
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    document.getElementById("start").style.display = "none";
+    requestAnimationFrame(loop);
+  } catch (err) {
+    status.textContent = "Error: " + err.message + " (allow camera access, open over https)";
+  }
+};
+
+// ---- Main loop ----
+function loop() {
+  const box = videoBox();
+  const now = performance.now() / 1000;
+
+  // Detect hands only when there is a new video frame
+  if (video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    lastResult = detector.detectForVideo(video, performance.now());
+  }
+
+  // Draw mirrored video
+  ctx.save();
+  ctx.translate(canvas.width, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(video, canvas.width - box.x - box.w, box.y, box.w, box.h);
+  ctx.restore();
+
+  // 1. Sort hands into Left / Right
+  const hands = {};
+  if (lastResult) {
+    lastResult.landmarks.forEach((hand, i) => {
+      let label = lastResult.handednesses[i][0].categoryName;
+      if (SWAP_HANDS) label = (label === "Left") ? "Right" : "Left";
+      hands[label] = hand;
+
+      if (showDots) {
+        ctx.fillStyle = "rgb(255,0,255)";
+        for (const p of hand) {
+          const s = toScreen(p, box);
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        const wrist = toScreen(hand[0], box);
+        ctx.fillStyle = "rgb(0,255,0)";
+        ctx.font = "bold 18px sans-serif";
+        ctx.fillText(label, wrist.x, wrist.y + 25);
+      }
+    });
+  }
+
+  // 2. Lock: left palm open = unlocked
+  let unlocked = false;
+  if (hands.Left) {
+    const count = fingersUp(hands.Left).filter(Boolean).length;
+    if (count >= 4) unlocked = true;
+  }
+
+  let penNow = false;
+
+  // 3. Right hand actions
+  if (unlocked && hands.Right) {
+    const right = hands.Right;
+    const fingers = fingersUp(right);
+    const tip = toScreen(right[8], box);
+
+    // Smoothing
+    if (smoothX === null) {
+      smoothX = tip.x; smoothY = tip.y;
+    } else {
+      smoothX += (tip.x - smoothX) * SMOOTH;
+      smoothY += (tip.y - smoothY) * SMOOTH;
+    }
+
+    const okSign = dist(right[4], right[8]) < 0.05 && fingers[2];
+    const fist = !fingers[1] && !fingers[2] && !fingers[3] && !fingers[4];
+    const pen = fingers[1] && !fingers[2] && !fingers[3] && !fingers[4];
+
+    if (!fist) fistStart = null;
+
+    if (okSign) {
+      if (now - lastAction > 1) {
+        colorIndex = (colorIndex + 1) % COLORS.length;
+        lastAction = now;
+      }
+    } else if (fist) {
+      if (fistStart === null) {
+        fistStart = now;
+      } else if (now - fistStart > 0.7 && now - lastAction > 1) {
+        points = [];
+        lastAction = now;
+        fistStart = null;
+      }
+    } else if (pen) {
+      penNow = true;
+      const color = COLORS[colorIndex];
+      if (lastPt === null) {                       // new stroke
+        points.push(makeFlower(smoothX, smoothY, color));
+        lastPt = { x: smoothX, y: smoothY };
+      } else {
+        const d = Math.hypot(smoothX - lastPt.x, smoothY - lastPt.y);
+        if (d > GAP) {
+          const steps = Math.floor(d / GAP);       // fill the gap with flowers
+          for (let s = 1; s <= steps; s++) {
+            const nx = lastPt.x + (smoothX - lastPt.x) * s * GAP / d;
+            const ny = lastPt.y + (smoothY - lastPt.y) * s * GAP / d;
+            points.push(makeFlower(nx, ny, color));
+          }
+          const last = points[points.length - 1];
+          lastPt = { x: last.x, y: last.y };
+        }
+      }
+    }
+
+    // pen cursor
+    ctx.strokeStyle = COLORS[colorIndex];
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(smoothX, smoothY, 10, 0, Math.PI * 2);
+    ctx.stroke();
+  } else {
+    smoothX = null; smoothY = null;
+  }
+
+  // Grace period: only end the stroke if the pen is gone for 0.3 s
+  if (penNow) {
+    penLost = null;
+  } else {
+    if (penLost === null) penLost = now;
+    if (now - penLost > 0.3) lastPt = null;
+  }
+
+  // 4. Draw all flowers
+  for (const f of points) drawFlower(f);
+
+  // 5. Status bar
+  const lockEl = document.getElementById("lock");
+  lockEl.textContent = unlocked ? "UNLOCKED" : "LOCKED";
+  lockEl.className = unlocked ? "unlocked" : "locked";
+  document.getElementById("swatch").style.background = COLORS[colorIndex];
+  document.getElementById("cname").textContent = COLOR_NAMES[colorIndex];
+
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
